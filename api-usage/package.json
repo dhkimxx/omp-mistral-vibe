@@ -1,0 +1,14 @@
+{
+  "name": "omp-mistral-api-usage",
+  "version": "0.5.0",
+  "description": "Mistral API spending and monthly allowance in omp usage, /usage and the status bar",
+  "type": "module",
+  "license": "MIT",
+  "author": "dhkimxx",
+  "repository": { "type": "git", "url": "git+https://github.com/dhkimxx/omp-mistral-vibe.git", "directory": "api-usage" },
+  "homepage": "https://github.com/dhkimxx/omp-mistral-vibe",
+  "bugs": { "url": "https://github.com/dhkimxx/omp-mistral-vibe/issues" },
+  "keywords": ["omp-plugin", "oh-my-pi", "omp", "mistral", "usage", "quota"],
+  "files": ["index.ts"],
+  "omp": { "extensions": ["./index.ts"] }
+}
