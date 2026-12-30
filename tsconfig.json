@@ -15,5 +15,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["index.ts", "index.test.ts", "package.json", "vibe/*.ts", "api-usage/*.ts"]
+  "include": ["index.ts", "index.test.ts", "package.json", "vibe/*.ts"]
 }
