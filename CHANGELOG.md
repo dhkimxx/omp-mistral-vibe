@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Develop against omp 19.9.0 types. No code change was needed: the type check and the tests pass against it, and the plugin, its model list, its usage entry and a `mistral-vibe` turn with a tool call work on omp 19.9.0 live.
+
 ## 0.4.0
 
 - Send audio and video parts of a message to Vibe as a short note instead of reading them as images. omp 19.8 added these content blocks; the plugin assumed every non-text part was an image and would have sent an audio block to Vibe as one.

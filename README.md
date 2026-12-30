@@ -176,7 +176,7 @@ Mistral usage is not built into omp yet. Pull requests that add it ([#19552](htt
 
 ## Compatibility
 
-Developed against omp 19.8.4 types and run live on omp 19.8.4 and 19.4.10, with Mistral Vibe 3.2.1 and 3.2.2 for the `mistral-vibe` provider. Verified live against Mistral Vibe sign-in keys on an **Education** plan (Vibe $150, API $15) and a **Pro** (`INDIVIDUAL`) plan (Vibe $300, API $30). The Free, Team and Enterprise handling follows Mistral's [OpenAPI spec](https://docs.mistral.ai/openapi.yaml) and is covered by tests that use spec-shaped payloads, not by a live account of those plans. If your plan reports something unexpected, open an issue with the output of `omp usage --provider mistral --json`, with account identifiers removed.
+Developed against omp 19.9.0 types and run live on omp 19.9.0, 19.8.11 and 19.4.10, with Mistral Vibe 3.2.1 and 3.2.2 for the `mistral-vibe` provider. Verified live against Mistral Vibe sign-in keys on an **Education** plan (Vibe $150, API $15) and a **Pro** (`INDIVIDUAL`) plan (Vibe $300, API $30). The Free, Team and Enterprise handling follows Mistral's [OpenAPI spec](https://docs.mistral.ai/openapi.yaml) and is covered by tests that use spec-shaped payloads, not by a live account of those plans. If your plan reports something unexpected, open an issue with the output of `omp usage --provider mistral --json`, with account identifiers removed.
 
 ## Development
 
