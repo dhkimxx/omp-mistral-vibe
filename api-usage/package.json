@@ -1,6 +1,6 @@
 {
   "name": "omp-mistral-api-usage",
-  "version": "0.5.0",
+  "version": "1.0.0",
   "description": "Mistral API spending and monthly allowance in omp usage, /usage and the status bar",
   "type": "module",
   "license": "MIT",

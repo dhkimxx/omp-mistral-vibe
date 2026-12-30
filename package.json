@@ -1,6 +1,6 @@
 {
   "name": "omp-mistral-vibe",
-  "version": "0.5.0",
+  "version": "1.0.0",
   "description": "Mistral Vibe models, tools and subscription usage in omp via the official vibe-acp client",
   "type": "module",
   "license": "MIT",

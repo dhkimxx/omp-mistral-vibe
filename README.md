@@ -26,7 +26,7 @@ Restart omp. Choose a model in `/model`, or run `omp --model mistral-vibe/mistra
 
 The plugin looks for Vibe's login marker or `.env` before registering models. Login is verified when an ACP session opens. Run `vibe --setup` and restart omp after signing in, switching accounts or changing profiles. Profiles using the system keyring or a Vibe-managed `.env` are supported. The plugin does not copy file-only OIDC tokens. It uses omp's keyless marker; it does not write a key to omp's credential store.
 
-### Upgrading from `omp-mistral` 0.4.x
+### Replacing `omp-mistral`
 
 ```sh
 omp plugin uninstall omp-mistral
