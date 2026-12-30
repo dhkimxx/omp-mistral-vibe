@@ -1,4 +1,3 @@
-import { clearInterval, setInterval } from "node:timers";
 import type { UsageFetchContext, UsageFetchParams, UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
@@ -78,31 +77,40 @@ function nonnegative(value: unknown): value is number {
 
 export const usageProvider: UsageProvider = {
   id: PROVIDER,
-  cacheVersion: 2026123001,
+  cacheVersion: 2026123002,
   usesRequestKey: true,
+  onDemandOnly: true,
   retainLastGoodOnFailure: false,
   supports: params => billingKey(params) !== undefined,
   async fetchUsage(params, ctx) {
     const key = billingKey(params);
     if (!key) return null;
     const data = (await getJson("budget", key, params.signal, ctx))?.api_budget;
-    if (!data || typeof data !== "object" || !("usage_percentage" in data) || !("initial_budget" in data)) return null;
-    const { usage_percentage: percentage, initial_budget: budget } = data;
-    if (!nonnegative(percentage) || !nonnegative(budget)) return null;
+    if (!data || typeof data !== "object" || !("usage_percentage" in data)) return null;
+    const percentage = data.usage_percentage;
+    if (!nonnegative(percentage)) return null;
+
+    // Inclusion is authoritative. Older responses only supplied an allowance amount.
+    const included = "included" in data ? data.included : undefined;
+    if (included === false) return null;
+    const legacy = "initial_budget" in data && nonnegative(data.initial_budget) ? data.initial_budget : undefined;
+    if (included !== true && legacy === undefined) return null;
+    const zeroAllowance = included !== true && legacy === 0;
+    const budget = legacy === 0 ? undefined : legacy;
 
     const subscription = await getJson("subscription", key, params.signal, ctx);
     // The API budget's own payg_enabled defaults to false even on metered subscriptions.
     const payg = subscription?.payg_enabled;
     const code = "currency" in data ? data.currency : undefined;
     const currency = typeof code === "string" && /^[A-Za-z]{3}$/.test(code) ? code.toUpperCase() : undefined;
-    const notes = [`Monthly budget: ${budget} ${currency ?? "(currency unavailable)"}`];
+    const notes: string[] = [];
+    if (budget !== undefined) notes.push(`Monthly budget: ${budget} ${currency ?? "(currency unavailable)"}`);
     if (typeof payg === "boolean") notes.push(`Pay-as-you-go overage: ${payg ? "enabled" : "disabled"}`);
-    if (budget === 0) notes.push("Zero budget; percentage is not a usable allowance.");
+    if (zeroAllowance) notes.push("Zero budget; percentage is not a usable allowance.");
 
     const usedFraction = percentage / 100;
-    const dollars = budget * usedFraction;
-    const usd = currency === "USD" && Number.isFinite(dollars);
-    const used = usd ? dollars : percentage;
+    const usd = currency === "USD" && budget !== undefined && Number.isFinite(budget * usedFraction);
+    const used = usd ? budget * usedFraction : percentage;
     const limit = usd ? budget : 100;
     const resetsAt = "reset_at" in data ? resetTimestamp(data.reset_at) : undefined;
     const accountId = params.credential.accountId;
@@ -111,12 +119,12 @@ export const usageProvider: UsageProvider = {
       label: "API monthly budget",
       scope: { provider: PROVIDER, ...(accountId ? { accountId } : {}), windowId: "monthly" },
       window: { id: "monthly", label: "Monthly", ...(resetsAt !== undefined ? { resetsAt } : {}) },
-      amount: budget === 0 ? { unit: "unknown" } : {
+      amount: zeroAllowance ? { unit: "unknown" } : {
         unit: usd ? "usd" : "percent", used, limit, remaining: Math.max(0, limit - used),
         usedFraction, remainingFraction: Math.max(0, 1 - usedFraction),
       },
-      status: budget === 0 ? "unknown" : percentage >= 100 && payg !== true ? "exhausted" : percentage >= 80 ? "warning" : "ok",
-      notes,
+      status: zeroAllowance ? "unknown" : percentage >= 100 && payg !== true ? "exhausted" : percentage >= 80 ? "warning" : "ok",
+      ...(notes.length ? { notes } : {}),
     };
     const planType = planName(subscription?.plan_name);
     return {
@@ -162,20 +170,29 @@ export default function mistralApiUsage(pi: ExtensionAPI): void {
   let report: UsageReport | undefined;
   let nextFetchAt = 0;
 
+  function stopPolling(): void {
+    clearInterval(timer);
+    timer = undefined;
+    pending?.abort();
+    pending = undefined;
+    latest = undefined;
+  }
+
   function publish(ctx: ExtensionContext): boolean {
-    const active = ctx.model?.provider === PROVIDER && canonical(ctx.model.baseUrl) && canonical(ctx.modelRegistry.getProviderBaseUrl(PROVIDER));
-    ctx.ui.setStatus(STATUS_KEY, report && active ? statusText(report, Date.now()) : undefined);
+    const active = ctx.hasUI && ctx.model?.provider === PROVIDER && canonical(ctx.model.baseUrl) && canonical(ctx.modelRegistry.getProviderBaseUrl(PROVIDER));
+    if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, report && active ? statusText(report, Date.now()) : undefined);
+    if (!active) stopPolling();
     return active;
   }
 
   async function refresh(ctx: ExtensionContext): Promise<void> {
-    if (!ctx.hasUI) return;
+    if (!publish(ctx)) return;
     latest = ctx;
     if (!timer) {
       timer = setInterval(() => { if (latest) void refresh(latest); }, TICK_MS);
       timer.unref();
     }
-    if (!publish(ctx) || pending || Date.now() < nextFetchAt) return;
+    if (pending || Date.now() < nextFetchAt) return;
     const request = new AbortController();
     pending = request;
     try {
@@ -196,11 +213,7 @@ export default function mistralApiUsage(pi: ExtensionAPI): void {
   }
 
   function reset(): void {
-    clearInterval(timer);
-    timer = undefined;
-    pending?.abort();
-    pending = undefined;
-    latest = undefined;
+    stopPolling();
     report = undefined;
     nextFetchAt = 0;
   }

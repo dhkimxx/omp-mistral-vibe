@@ -54,8 +54,35 @@ test("only the API allowance contributes to usage, even if the sibling budget is
   assert.doesNotMatch(JSON.stringify(report), /test-key/);
 });
 
+test("included allowances use percentages when the legacy amount is missing, invalid or zero", async () => {
+  for (const initial_budget of [undefined, null, "40", -1, 0]) {
+    const api_budget = { included: true, usage_percentage: 125, currency: "USD", initial_budget, reset_at: "2026-12-01T00:00:00Z" };
+    const report = await harness({ api_budget }, { payg_enabled: true, plan_name: "TEAM" }).fetch();
+    assert.ok(report);
+    const [api] = report.limits;
+    assert.deepEqual(api.amount, { unit: "percent", used: 125, limit: 100, remaining: 0, usedFraction: 1.25, remainingFraction: 0 });
+    assert.equal(api.status, "warning");
+    assert.deepEqual(api.notes, ["Pay-as-you-go overage: enabled"]);
+    assert.equal(statusText(report, NOW), "Mistral Team · API 125% · resets 11d");
+  }
+  const withAmount = await harness({ api_budget: { ...detail(25, 40), included: true } }).fetch();
+  assert.equal(withAmount?.limits[0].amount.unit, "usd");
+  assert.equal(withAmount?.limits[0].amount.used, 10);
+});
+
+test("excluded allowances cannot be revived by a legacy dollar amount or produce a false exhaustion", async () => {
+  for (const api_budget of [{ included: false, usage_percentage: 100 }, { ...detail(120, 40), included: false }]) {
+    const h = harness({ api_budget });
+    assert.equal(await h.fetch(), null);
+    assert.equal(h.calls.length, 1);
+  }
+});
+
 test("missing, malformed or negative API allowances return no report and skip subscription", async () => {
-  for (const api_budget of [undefined, null, {}, [], { ...detail(1), usage_percentage: "10" }, detail(-1), detail(1, -1), detail(Infinity), detail(1, NaN)]) {
+  for (const api_budget of [
+    undefined, null, {}, [], { ...detail(1), usage_percentage: "10" }, detail(-1), detail(1, -1), detail(Infinity), detail(1, NaN),
+    { included: true }, { included: true, usage_percentage: -1 }, { included: "true", usage_percentage: 10 }, { usage_percentage: 15 },
+  ]) {
     const h = harness({ api_budget, vibe_budget: detail(40) });
     assert.equal(await h.fetch(), null);
     assert.equal(h.calls.length, 1);
@@ -190,6 +217,7 @@ test("an unavailable subscription leaves the API allowance intact", async () => 
 
 interface ReportQuery {
   provider: string;
+  background?: boolean;
   baseUrlResolver(provider: string): string | undefined;
   signal: AbortSignal;
 }
@@ -216,8 +244,9 @@ function wiring() {
   return { registered, ctx, statuses, queries, response, emit: (event: string) => handlers.get(event)?.({}, ctx) };
 }
 
-test("registers usage alone and shares the host's scoped report for active Mistral status", async () => {
-  const report = await harness({ api_budget: { ...detail(25), reset_at: null } }, { plan_name: "TEAM" }).fetch();
+test("on-demand usage still supports explicit reports and active Mistral status", async () => {
+  assert.equal(usageProvider.onDemandOnly, true);
+  const report = await harness({ api_budget: { included: true, usage_percentage: 25 } }, { plan_name: "TEAM" }).fetch();
   assert.ok(report);
   const w = wiring();
   try {
@@ -226,6 +255,7 @@ test("registers usage alone and shares the host's scoped report for active Mistr
     w.emit("turn_end");
     const [query] = w.queries;
     assert.equal(query.provider, "mistral");
+    assert.notEqual(query.background, true);
     assert.equal(query.baseUrlResolver("mistral"), "https://api.mistral.ai/v1");
     w.response.resolve([report]);
     await w.response.promise;
@@ -262,6 +292,50 @@ test("no status probe without a UI, with another provider, or with a custom mode
     assert.ok(w.statuses.every(text => text === undefined));
   } finally {
     w.emit("session_shutdown");
+  }
+});
+
+test("polling starts only for a selected API model and stops immediately when it is deselected", () => {
+  const w = wiring();
+  const start = globalThis.setInterval;
+  const stop = globalThis.clearInterval;
+  const timers = new Set<unknown>();
+  try {
+    globalThis.setInterval = new Proxy(start, {
+      apply(target, receiver, args) {
+        const timer = Reflect.apply(target, receiver, args);
+        timers.add(timer);
+        return timer;
+      },
+    });
+    globalThis.clearInterval = new Proxy(stop, {
+      apply(target, receiver, args) {
+        timers.delete(args[0]);
+        return Reflect.apply(target, receiver, args);
+      },
+    });
+    w.ctx.model.provider = "anthropic";
+    w.emit("session_start");
+    assert.equal(timers.size, 0);
+    w.ctx.model.provider = "mistral";
+    w.emit("agent_start");
+    w.emit("turn_end");
+    assert.equal(timers.size, 1);
+    w.ctx.model.provider = "anthropic";
+    w.emit("agent_end");
+    assert.equal(timers.size, 0);
+    assert.equal(w.queries[0].signal.aborted, true);
+    w.ctx.model.provider = "mistral";
+    w.emit("agent_start");
+    assert.equal(timers.size, 1);
+    assert.equal(w.queries.length, 2);
+    w.ctx.hasUI = false;
+    w.emit("turn_end");
+    assert.equal(timers.size, 0);
+  } finally {
+    w.emit("session_shutdown");
+    globalThis.setInterval = start;
+    globalThis.clearInterval = stop;
   }
 });
 
