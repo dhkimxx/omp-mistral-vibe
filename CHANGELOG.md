@@ -1,8 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
-- Develop against omp 19.9.0 types. No code change was needed: the type check and the tests pass against it, and the plugin, its model list, its usage entry and a `mistral-vibe` turn with a tool call work on omp 19.9.0 live.
+- Rename `omp-mistral` to `omp-mistral-vibe`. Uninstall the old plugin first. Model IDs, Vibe sign-in and the managed home stay the same.
+- Use only the official Vibe login and allowance for `mistral-vibe`. `omp usage --provider mistral-vibe` now works without a Mistral API key. Show the plan, monthly usage and shorter windows when available.
+- Remove injected fallback chains and reserve checks. A Vibe refusal stays a Vibe error. User-configured omp retry policies and Mistral pay-as-you-go settings remain in effect.
+- Move API budget reporting to the optional `omp-mistral-api-usage` monitor for the built-in `mistral` provider. Install it separately to keep tracking API usage.
+- Use Vibe catalog limits and matching omp model prices for token-cost estimates. Release unused agent processes and tool bridges.
 
 ## 0.4.0
 

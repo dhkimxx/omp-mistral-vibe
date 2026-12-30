@@ -7,14 +7,14 @@
  * auth_mechanism.json says which one to use, and a ~/.vibe/.env is linked, not copied.
  */
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { constants as fsConstants, statSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { VibeLaunch } from "./host.ts";
 
-export const MANAGED_CONFIG = `# Managed by omp-mistral: restored before vibe-acp starts. Edit ~/.vibe/config.toml for your own Vibe.
+export const MANAGED_CONFIG = `# Managed by omp-mistral-vibe: restored before vibe-acp starts. Edit ~/.vibe/config.toml for your own Vibe.
 # Vibe's agent loop stays; its own file, shell and connector tools are off, and every tool call asks
 # omp first, which runs the call with its own tools.
 default_approval_policy = "ask"
@@ -33,7 +33,30 @@ export function userVibeHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.VIBE_HOME?.trim() || path.join(os.homedir(), ".vibe");
 }
 
-/** Where omp-mistral keeps vibe-acp's home and its own markers. */
+/**
+ * Usage-cache generation, not a credential or proof of login.
+ * Vibe replaces its mechanism marker on login and removes it on logout.
+ * Never read the dotenv or keyring; ACP verifies the actual account.
+ */
+export function profileVersion(env: NodeJS.ProcessEnv = process.env): number | undefined {
+  const home = path.resolve(userVibeHome(env));
+  const id = createHash("sha256").update(home);
+  let found = false;
+  for (const name of ["auth_mechanism.json", ".env"]) {
+    let file;
+    try {
+      file = statSync(path.join(home, name), { throwIfNoEntry: false });
+    } catch {
+      return undefined;
+    }
+    if (!file?.isFile()) continue;
+    found = true;
+    id.update(`:${name}:${file.ino}:${file.mtimeMs}`);
+  }
+  return found ? id.digest().readUIntBE(0, 6) : undefined;
+}
+
+/** Where omp-mistral-vibe keeps its isolated Vibe home. */
 export function stateDir(env: NodeJS.ProcessEnv = process.env): string {
   return env.OMP_MISTRAL_VIBE_DIR?.trim() || path.join(os.homedir(), ".omp", "mistral-vibe");
 }
@@ -199,38 +222,34 @@ async function mirror(source: string, target: string, how: "copy" | "link"): Pro
   } catch {
     // Not a link yet.
   }
-  await fs.rm(target, { force: true });
-  await fs.symlink(source, target);
+  const temp = `${target}.${randomUUID()}.tmp`;
+  await fs.symlink(source, temp);
+  try {
+    await fs.rename(temp, target);
+  } finally {
+    await fs.rm(temp, { force: true });
+  }
 }
 
 /** Create vibe-acp's home, write the managed config, mirror sign-in, and return the launch environment. */
 export async function prepareLaunch(binary: string, env: NodeJS.ProcessEnv = process.env): Promise<VibeLaunch> {
-  const home = path.join(stateDir(env), "home");
+  const home = path.resolve(stateDir(env), "home");
+  const source = path.resolve(userVibeHome(env));
   await fs.mkdir(home, { recursive: true, mode: 0o700 });
-  await fs.chmod(home, 0o700);
-  const source = userVibeHome(env);
-  if (path.resolve(source) !== path.resolve(home)) {
-    await mirror(path.join(source, "auth_mechanism.json"), path.join(home, "auth_mechanism.json"), "copy");
-    await mirror(path.join(source, ".env"), path.join(home, ".env"), "link");
+  if (await fs.realpath(home) === await fs.realpath(source).catch(() => source)) {
+    throw new Error("VIBE_HOME must differ from the managed Vibe home.");
   }
+  await fs.chmod(home, 0o700);
+  await mirror(path.join(source, "auth_mechanism.json"), path.join(home, "auth_mechanism.json"), "copy");
+  await mirror(path.join(source, ".env"), path.join(home, ".env"), "link");
   await ensureManagedConfig(path.join(home, "config.toml"));
   const child: NodeJS.ProcessEnv = {};
   // VIBE_* variables outrank config.toml in Vibe; a user's own overrides must not reach this home.
-  for (const [key, value] of Object.entries(env)) if (!key.startsWith("VIBE_")) child[key] = value;
+  // A console key exported for omp's API provider must not override the Vibe login.
+  for (const [key, value] of Object.entries(env)) {
+    if (!key.startsWith("VIBE_") && key !== "MISTRAL_API_KEY") child[key] = value;
+  }
   child.VIBE_HOME = home;
   return { binary, env: child };
 }
 
-/** Show `message` once per install; the marker lives in the state directory. */
-export async function once(marker: string, show: () => void, env: NodeJS.ProcessEnv = process.env): Promise<void> {
-  const file = path.join(stateDir(env), marker);
-  try {
-    await fs.access(file);
-    return;
-  } catch {
-    // Not shown yet.
-  }
-  show();
-  await fs.mkdir(stateDir(env), { recursive: true, mode: 0o700 });
-  await fs.writeFile(file, `${new Date().toISOString()}\n`);
-}

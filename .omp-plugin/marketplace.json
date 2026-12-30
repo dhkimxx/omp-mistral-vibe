@@ -1,0 +1,12 @@
+{
+  "name": "mistral-tools",
+  "owner": { "name": "dhkimxx" },
+  "plugins": [
+    {
+      "name": "omp-mistral-api-usage",
+      "description": "Monitor the built-in mistral provider's API allowance without adding or routing models.",
+      "version": "0.5.0",
+      "source": "./api-usage"
+    }
+  ]
+}
