@@ -67,19 +67,23 @@ export class AcpConnection {
   }
 
   close(): void {
-    this.#transport.close();
+    if (this.#closedReason !== undefined) return;
     this.#closed("closed by host");
+    this.#transport.close();
   }
 
   #send(message: object): void {
+    if (this.#closedReason !== undefined) return;
     try {
       this.#transport.write(`${JSON.stringify(message)}\n`);
     } catch (error) {
       this.#closed(error instanceof Error ? error.message : "write failed");
+      this.#transport.close();
     }
   }
 
   #receive(line: string): void {
+    if (this.#closedReason !== undefined) return;
     let message: unknown;
     try {
       message = JSON.parse(line);
@@ -164,7 +168,16 @@ export function spawnTransport(binary: string, options: { cwd: string; env: Node
   });
   child.on("error", error => finish(`failed to start ${binary}: ${error.message}`));
   child.on("exit", (code, signal) => finish(`vibe-acp exited (${signal ?? code})`));
-  child.stdin.on("error", () => undefined);
+  const stop = (reason = "closed by host") => {
+    if (closed) return;
+    finish(reason);
+    child.stdin.end();
+    child.kill("SIGTERM");
+    const force = setTimeout(() => child.kill("SIGKILL"), 5_000);
+    force.unref();
+    child.once("exit", () => clearTimeout(force));
+  };
+  child.stdin.on("error", error => stop(`write failed: ${error.message}`));
   return {
     write: line => {
       child.stdin.write(line);
@@ -175,12 +188,6 @@ export function spawnTransport(binary: string, options: { cwd: string; env: Node
     onClose: listener => {
       closeListeners.push(listener);
     },
-    close: () => {
-      child.stdin.end();
-      child.kill("SIGTERM");
-      const force = setTimeout(() => child.kill("SIGKILL"), 5_000);
-      force.unref();
-      child.once("exit", () => clearTimeout(force));
-    },
+    close: stop,
   };
 }

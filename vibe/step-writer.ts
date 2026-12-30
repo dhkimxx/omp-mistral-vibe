@@ -4,6 +4,7 @@
  */
 import type { AssistantMessage, AssistantMessageEventStream, Model, ToolCall } from "@oh-my-pi/pi-ai";
 import type { FinalizeResult } from "@oh-my-pi/pi-ai/error";
+import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 
 interface StepUsage {
   input: number;
@@ -12,20 +13,17 @@ interface StepUsage {
   context: number;
 }
 
-type Rates = Pick<Model["cost"], "input" | "output" | "cacheRead">;
-
 export class StepWriter {
   readonly output: AssistantMessage;
   readonly #stream: AssistantMessageEventStream;
-  /** USD per million tokens, from the registered model. */
-  readonly #rates: Rates;
+  readonly #model: Model;
   #textIndex: number | undefined;
   #thinkingIndex: number | undefined;
   #done = false;
 
   constructor(model: Model, stream: AssistantMessageEventStream) {
     this.#stream = stream;
-    this.#rates = model.cost;
+    this.#model = model;
     this.output = {
       role: "assistant",
       content: [],
@@ -44,11 +42,6 @@ export class StepWriter {
       timestamp: Date.now(),
     };
     stream.push({ type: "start", partial: this.output });
-  }
-
-  /** True once `done` or `error` was emitted; later calls are ignored. */
-  get done(): boolean {
-    return this.#done;
   }
 
   text(delta: string): void {
@@ -98,12 +91,7 @@ export class StepWriter {
     target.output = usage.output;
     target.totalTokens = usage.input + usage.cacheRead + usage.output;
     if (usage.context > 0) target.contextTokens = usage.context;
-    const cost = target.cost;
-    cost.input = this.#rates.input * usage.input / 1_000_000;
-    cost.output = this.#rates.output * usage.output / 1_000_000;
-    cost.cacheRead = this.#rates.cacheRead * usage.cacheRead / 1_000_000;
-    cost.cacheWrite = 0;
-    cost.total = cost.input + cost.output + cost.cacheRead;
+    calculateCost(this.#model, target, this.output.timestamp);
   }
 
   finish(reason: "stop" | "length" | "toolUse"): void {

@@ -54,10 +54,9 @@ export interface VibeHostOptions {
   ephemeral?: boolean;
   /** The omp session this host serves. `releaseSession` for any other session leaves the host running. */
   sessionId?: string;
-  /** Runs before a new prompt (not before a tool result is delivered); throw to refuse the step. */
-  beforePrompt?(): Promise<void>;
-  /** Rewrites an error before omp classifies it; {@link vibeError} runs after it. */
-  mapError?(error: unknown): unknown;
+  /** Validate a newly created or restored session before it receives user input. */
+  onSession?(connection: AcpConnection, sessionId: string): Promise<void>;
+  onClose?(): void;
 }
 
 interface Parked {
@@ -102,10 +101,13 @@ function vibeError(error: unknown): unknown {
   if (!(error instanceof AcpRequestError)) return error;
   const data = record(error.data);
   switch (error.code) {
-    case -31001:
-      return data.reason === "usage_limit"
-        ? new ProviderHttpError(`Mistral Vibe usage limit reached. ${error.message}`, 429, { cause: error })
-        : new ProviderHttpError(`Mistral Vibe rate limit: ${error.message}`, 429, { cause: error });
+    case -31001: {
+      if (data.reason !== "usage_limit") return new ProviderHttpError(`Mistral Vibe rate limit: ${error.message}`, 429, { cause: error });
+      const reset = typeof data.resetAt === "string" ? Date.parse(data.resetAt) : NaN;
+      const delay = reset - Date.now();
+      const hint = delay > 0 ? ` retry-after-ms=${delay}` : "";
+      return new ProviderHttpError(`Mistral Vibe usage limit reached. ${error.message}${hint}`, 429, { cause: error });
+    }
     case -31004:
       return new Error(`context_length_exceeded: ${error.message}`, { cause: error });
     case -32000:
@@ -120,7 +122,6 @@ function vibeError(error: unknown): unknown {
 export class VibeHost {
   readonly #options: VibeHostOptions;
   #connection: AcpConnection | undefined;
-  #starting: Promise<AcpConnection> | undefined;
   #loadSession = false;
   #sessionId: string | undefined;
   #sessionLoaded = false;
@@ -162,6 +163,8 @@ export class VibeHost {
     this.#abandonTurn();
     this.#forgetSession();
     this.#stopProcess();
+    this.#notify();
+    this.#options.onClose?.();
   }
 
   /**
@@ -183,10 +186,15 @@ export class VibeHost {
 
   async #step(model: Model, context: Context, options: SimpleStreamOptions | undefined, writer: StepWriter): Promise<void> {
     const signal = options?.signal;
+    const abort = () => {
+      if (!this.#turn) this.#stopProcess();
+      this.#notify();
+    };
     this.#clearIdle();
     try {
-      if (this.#closed) throw new Error("Mistral Vibe host is closed");
-      if (signal?.aborted) throw signal.reason ?? new Error("aborted");
+      this.#assertOpen();
+      signal?.throwIfAborted();
+      signal?.addEventListener("abort", abort, { once: true });
       const tools = mcpTools(context.tools ?? []);
       this.#tools = tools.defs;
       this.#byWire = tools.byWire;
@@ -196,25 +204,28 @@ export class VibeHost {
       const resumed = this.#turn ? this.#resume(messages, writer) : false;
       if (!resumed) {
         if (this.#turn) await this.#cancelTurn();
-        await this.#options.beforePrompt?.();
         await this.#startPrompt(model, context.systemPrompt?.join("\n\n") ?? "", messages, cwd, options, writer);
       }
-      await this.#drive(writer, signal);
-      if (!writer.done) throw new Error("Mistral Vibe step ended without a result");
+      const reason = await this.#drive(writer, signal);
+      this.#writer = undefined;
+      writer.finish(reason);
+      if (!this.#options.ephemeral) this.#ledger.push(ledgerEntry(writer.output));
     } catch (error) {
       this.#writer = undefined;
       if (signal?.aborted) {
         // Like a cancel in Vibe itself: the session keeps the turn so far, and the
         // next step continues it if omp's transcript still extends the ledger.
         await this.#cancelTurn();
+        if (!this.#sessionId) this.#forgetSession();
       } else {
-        // The session saw input the transcript may not keep: the next step replays.
+        // Never reuse an unchecked or failed session. Replay the transcript on the next step.
         this.#abandonTurn();
         this.#forgetSession();
+        this.#stopProcess();
       }
-      const mapped = this.#options.mapError ? this.#options.mapError(error) : error;
-      writer.fail(await finalize(vibeError(mapped), { api: model.api, provider: model.provider, model: model.id, ...(signal ? { signal } : {}) }));
+      writer.fail(await finalize(vibeError(error), { api: model.api, provider: model.provider, model: model.id, ...(signal ? { signal } : {}) }));
     } finally {
+      signal?.removeEventListener("abort", abort);
       this.#scheduleIdle();
     }
   }
@@ -250,7 +261,7 @@ export class VibeHost {
     options: SimpleStreamOptions | undefined,
     writer: StepWriter,
   ): Promise<void> {
-    const connection = await this.#connect(cwd);
+    const connection = await this.#connect(cwd, options?.signal);
     let blocks: PromptBlock[] | undefined;
     const rest = this.#sessionId && this.#cwd === cwd ? matchLedger(messages, this.#ledger) : undefined;
     if (rest?.length && rest.every(isInputMessage)) {
@@ -261,6 +272,8 @@ export class VibeHost {
       blocks = replayBlocks(system, messages);
     }
     await this.#configure(connection, model.id, this.#options.thinking(model.id, options));
+    this.#assertOpen();
+    options?.signal?.throwIfAborted();
     this.#ledger = messages.map(ledgerEntry);
     this.#attach(writer);
     const turn: Turn = { parked: [], cancelled: false };
@@ -279,53 +292,47 @@ export class VibeHost {
   }
 
   /** Wait for the step's end: a parked tool call, the end of Vibe's turn, or an abort. */
-  async #drive(writer: StepWriter, signal: AbortSignal | undefined): Promise<void> {
-    const aborted = signal ? new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true })) : undefined;
+  async #drive(writer: StepWriter, signal: AbortSignal | undefined): Promise<"stop" | "length" | "toolUse"> {
     for (;;) {
-      if (signal?.aborted) throw signal.reason ?? new Error("aborted");
+      signal?.throwIfAborted();
       const turn = this.#turn;
       if (!turn) throw new Error("Mistral Vibe turn is gone");
       if (turn.settled) {
         this.#turn = undefined;
-        this.#writer = undefined;
         if (!turn.settled.ok) throw turn.settled.error;
         this.#flushUsage(writer);
-        writer.finish(turn.settled.stopReason === "max_tokens" ? "length" : "stop");
-        this.#ledger.push(ledgerEntry(writer.output));
-        return;
+        return turn.settled.stopReason === "max_tokens" ? "length" : "stop";
       }
       const head = turn.parked[0];
       if (head && !head.emitted) {
         head.emitted = true;
         this.#flushUsage(writer);
         writer.toolCall(head.call);
-        writer.finish("toolUse");
-        this.#ledger.push(ledgerEntry(writer.output));
-        this.#writer = undefined;
-        return;
+        return "toolUse";
       }
-      const changed = this.#changed.promise;
-      await (aborted ? Promise.race([changed, aborted]) : changed);
+      await this.#changed.promise;
     }
   }
 
   // ── session and process ──────────────────────────────────────────────────
 
-  async #connect(cwd: string): Promise<AcpConnection> {
-    if (this.#connection && this.#connection.closedReason === undefined) return this.#connection;
-    this.#starting ??= this.#spawn(cwd).finally(() => {
-      this.#starting = undefined;
-    });
-    return this.#starting;
+  #assertOpen(): void {
+    if (this.#closed) throw new Error("Mistral Vibe host is closed");
   }
 
-  async #spawn(cwd: string): Promise<AcpConnection> {
+  async #connect(cwd: string, signal: AbortSignal | undefined): Promise<AcpConnection> {
+    this.#assertOpen();
+    signal?.throwIfAborted();
+    if (this.#connection) return this.#connection;
     let transport = this.#options.spare?.(cwd);
     if (!transport) {
       const launch = await this.#options.launch();
+      this.#assertOpen();
+      signal?.throwIfAborted();
       transport = this.#options.transport ? this.#options.transport(launch, cwd) : spawnTransport(launch.binary, { cwd, env: launch.env });
     }
-    const connection = new AcpConnection(transport, {
+    // Own the process before waiting for initialize, so shutdown can reject a pending handshake.
+    const connection = this.#connection = new AcpConnection(transport, {
       request: (method, params) => this.#onRequest(method, params),
       notification: (method, params) => this.#onNotification(method, params),
     });
@@ -335,48 +342,43 @@ export class VibeHost {
       this.#sessionLoaded = false;
       this.#notify();
     });
-    try {
-      const init = record(await connection.request("initialize", {
-        protocolVersion: ACP_PROTOCOL,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo: { name: "omp-mistral", title: "omp-mistral", version: this.#options.clientVersion },
-      }));
-      const capabilities = record(init.agentCapabilities);
-      if (record(capabilities.mcpCapabilities).http !== true) throw new Error("This vibe-acp does not accept HTTP MCP servers; update Mistral Vibe.");
-      this.#loadSession = capabilities.loadSession === true;
-    } catch (error) {
-      connection.close();
-      throw error;
-    }
-    this.#connection = connection;
-    this.#sessionLoaded = false;
+    const init = record(await connection.request("initialize", {
+      protocolVersion: ACP_PROTOCOL,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientInfo: { name: "omp-mistral-vibe", title: "omp-mistral-vibe", version: this.#options.clientVersion },
+    }));
+    const capabilities = record(init.agentCapabilities);
+    if (record(capabilities.mcpCapabilities).http !== true) throw new Error("This vibe-acp does not accept HTTP MCP servers; update Mistral Vibe.");
+    this.#loadSession = capabilities.loadSession === true;
     return connection;
   }
 
   /** The session exists in this process; after a restart, load it. False when it cannot be restored. */
   async #ensureSession(connection: AcpConnection, cwd: string): Promise<boolean> {
-    if (!this.#sessionId) return false;
+    const sessionId = this.#sessionId;
+    if (!sessionId) return false;
     if (this.#sessionLoaded) return true;
     if (!this.#loadSession) return false;
     this.#loading = true;
     try {
-      await connection.request("session/load", { sessionId: this.#sessionId, cwd, mcpServers: this.#mcpServers() });
-      this.#sessionLoaded = true;
-      this.#modelId = undefined;
-      this.#thinking = undefined;
-      return true;
+      await connection.request("session/load", { sessionId, cwd, mcpServers: this.#mcpServers() });
     } catch {
       return false;
     } finally {
       this.#loading = false;
     }
+    // A rejected login is not a failed load: do not retry it via session/new.
+    await this.#acceptSession(connection, sessionId, cwd);
+    return true;
   }
 
   async #newSession(connection: AcpConnection, cwd: string): Promise<void> {
     const previous = this.#sessionLoaded ? this.#sessionId : undefined;
     this.#forgetSession();
     if (previous) connection.request("session/close", { sessionId: previous }).catch(() => undefined);
+    this.#assertOpen();
     const bridge = await this.#options.bridge();
+    this.#assertOpen();
     this.#route = bridge.add({
       tools: () => this.#tools,
       call: async name => {
@@ -387,8 +389,17 @@ export class VibeHost {
     });
     const created = record(await connection.request("session/new", { cwd, mcpServers: this.#mcpServers() }));
     if (typeof created.sessionId !== "string") throw new Error("vibe-acp returned no session id");
-    this.#sessionId = created.sessionId;
+    await this.#acceptSession(connection, created.sessionId, cwd);
+  }
+
+  async #acceptSession(connection: AcpConnection, sessionId: string, cwd: string): Promise<void> {
+    await this.#options.onSession?.(connection, sessionId);
+    this.#assertOpen();
+    if (connection.closedReason !== undefined) throw new Error(`Mistral Vibe connection closed: ${connection.closedReason}`);
+    this.#sessionId = sessionId;
     this.#sessionLoaded = true;
+    this.#modelId = undefined;
+    this.#thinking = undefined;
     this.#cwd = cwd;
   }
 
@@ -426,6 +437,7 @@ export class VibeHost {
     this.#calls.clear();
     this.#totals = { ...ZERO };
     this.#base = { ...ZERO };
+    this.#used = 0;
   }
 
   #stopProcess(): void {
@@ -445,11 +457,12 @@ export class VibeHost {
       turn.cancelled = true;
       for (const parked of turn.parked) parked.respond({ outcome: { outcome: "cancelled" } });
       this.#connection?.notify("session/cancel", { sessionId: this.#sessionId });
-      const deadline = Date.now() + 10_000;
-      while (!turn.settled && this.#connection && Date.now() < deadline) {
-        await Promise.race([this.#changed.promise, new Promise(resolve => setTimeout(resolve, 500))]);
+      const timeout = setTimeout(() => this.#stopProcess(), 10_000);
+      try {
+        while (!turn.settled && this.#connection) await this.#changed.promise;
+      } finally {
+        clearTimeout(timeout);
       }
-      if (!turn.settled) this.#stopProcess();
     }
     if (this.#turn === turn) this.#turn = undefined;
   }
@@ -492,16 +505,12 @@ export class VibeHost {
   #scheduleIdle(): void {
     this.#clearIdle();
     if (this.#closed) return;
-    const parked = this.#turn !== undefined;
-    if (this.#options.ephemeral && !parked) {
-      this.close();
-      return;
-    }
-    const delay = parked ? PARKED_IDLE_MS : this.#options.idleMs ?? IDLE_MS;
+    // Without retained session state no later step can resume even a parked approval.
+    if (this.#options.ephemeral) return this.close();
+    const delay = this.#turn ? PARKED_IDLE_MS : this.#options.idleMs ?? IDLE_MS;
     this.#idle = setTimeout(() => {
       this.#idle = undefined;
-      if (this.#options.ephemeral) return this.close();
-      // A parked turn left alone this long is abandoned; the session is kept for session/load.
+      // Only a cleanly completed session is kept for session/load.
       if (this.#turn) {
         this.#abandonTurn();
         this.#forgetSession();

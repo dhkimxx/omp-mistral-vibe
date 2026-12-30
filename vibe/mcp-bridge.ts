@@ -44,13 +44,17 @@ export class McpBridge {
       if (bridge) void bridge.#handle(request, response);
       else reply(response, 503);
     });
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => resolve());
-    });
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+    await promise;
+    server.off("error", reject);
     server.unref();
     const address = server.address();
-    if (!address || typeof address === "string") throw new Error("MCP bridge has no TCP address");
+    if (!address || typeof address === "string") {
+      server.close();
+      throw new Error("MCP bridge has no TCP address");
+    }
     bridge = new McpBridge(server, address.port);
     return bridge;
   }
@@ -65,6 +69,7 @@ export class McpBridge {
   close(): void {
     this.#routes.clear();
     this.#server.close();
+    this.#server.closeAllConnections();
   }
 
   async #handle(request: IncomingMessage, response: ServerResponse): Promise<void> {

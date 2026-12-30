@@ -8,7 +8,7 @@ import { Flag, is } from "@oh-my-pi/pi-ai/error";
 import type { LineTransport } from "./acp.ts";
 import { VIBE_API } from "./host.ts";
 import { McpBridge } from "./mcp-bridge.ts";
-import { checkBudget, loadModels, modelInputs, VIBE_PROVIDER, VibeProvider, vibeThinking } from "./provider.ts";
+import { loadModels, modelInputs, VIBE_PROVIDER, VibeProvider, vibeThinking } from "./provider.ts";
 import { inputBlocks, ledgerEntry, matchLedger, mcpTools, replayBlocks } from "./transcript.ts";
 
 type Json = Record<string, unknown>;
@@ -38,21 +38,32 @@ class FakeAgent {
   #pending = new Map<number, (value: Json) => void>();
   #next = 1000;
   #onCancel: (() => void) | undefined;
+  #disconnect: (() => void) | undefined;
 
   constructor(readonly script: ((call: PromptCall) => Promise<Json>)[]) {}
 
   transport(): LineTransport {
     this.spawned++;
     const listeners: ((line: string) => void)[] = [];
+    const closed: ((reason: string) => void)[] = [];
+    const disconnect = () => {
+      for (const listener of closed.splice(0)) listener("agent exited");
+    };
+    this.#disconnect = disconnect;
     this.#send = line => queueMicrotask(() => listeners.forEach(listener => listener(line)));
     return {
       write: line => void this.#receive(JSON.parse(line) as Json),
       onLine: listener => listeners.push(listener),
-      onClose: () => undefined,
+      onClose: listener => closed.push(listener),
       close: () => {
         this.closes++;
+        disconnect();
       },
     };
+  }
+
+  disconnect(): void {
+    this.#disconnect?.();
   }
 
   update(sessionId: string, update: Json): void {
@@ -129,6 +140,7 @@ class FakeAgent {
         this.mcpUrl = String(((params.mcpServers as Json[])[0] ?? {}).url ?? "");
         return { sessionId: `vibe-${this.sessions}` };
       }
+      case "session/load":
       case "session/set_config_option":
       case "session/close":
         return {};
@@ -205,7 +217,7 @@ test("a plain turn streams text and Vibe's token usage", async () => {
   assert.deepEqual(message.content.map(part => part.type), ["thinking", "text"]);
   assert.equal((message.content[1] as { text: string }).text, "Hello");
   assert.deepEqual([message.usage.input, message.usage.cacheRead, message.usage.output, message.usage.contextTokens], [2000, 4000, 20, 6000]);
-  // 2000 uncached input, 4000 cached and 20 output tokens at GLM's per-million prices.
+  // 2000 uncached input, 4000 cached and 20 output tokens at the supplied rates.
   assert.deepEqual(
     [message.usage.cost.input, message.usage.cost.output, message.usage.cost.cacheRead, message.usage.cost.cacheWrite].map(value => Number(value.toFixed(9))),
     [0.0028, 0.000088, 0.00056, 0],
@@ -214,8 +226,21 @@ test("a plain turn streams text and Vibe's token usage", async () => {
   assert.equal(agent.sessions, 1);
   assert.match(agent.prompts[0]!, /<host-instructions>[\s\S]*You are omp\.[\s\S]*<\/host-instructions>\nhi$/);
   const init = agent.received.find(entry => entry.method === "initialize")!;
-  assert.deepEqual((init.params.clientInfo as Json).name, "omp-mistral");
+  assert.deepEqual(init.params.clientInfo, { name: "omp-mistral-vibe", title: "omp-mistral-vibe", version: "test" });
   for (const host of state.values()) host.close();
+});
+
+test("cost uses the host's long-context tier including cached input", async () => {
+  const { provider } = harness([async ({ sessionId, agent }) => {
+    agent.update(sessionId, { sessionUpdate: "usage_update", _meta: { promptTokens: 1200, cachedTokens: 800, completionTokens: 100 } });
+    return { stopReason: "end_turn" };
+  }]);
+  const model = {
+    ...MODEL,
+    cost: { ...MODEL.cost, longContext: { inputThreshold: 1000, input: 2, output: 4, cacheRead: 1, cacheWrite: 0 } },
+  };
+  const message = await provider.streamSimple(model, { messages: [user("long input")] }).result();
+  assert.equal(Number(message.usage.cost.total.toFixed(9)), 0.002);
 });
 
 test("an omp tool call parks Vibe's approval, and the next step delivers omp's result through MCP", async () => {
@@ -284,31 +309,85 @@ test("Vibe's usage limit becomes omp's usage-limit error with a retry hint until
   for (const host of state.values()) host.close();
 });
 
-test("a rate limit stays a transient error, not a usage limit", async () => {
-  const { run, state } = harness([async () => {
-    throw new AgentError(-31001, "Rate limit exceeded.");
+test("a rate limit stays transient even if the agent reports a reset", async () => {
+  const { run, provider } = harness([async () => {
+    throw new AgentError(-31001, "Rate limit exceeded.", { reason: "rate_limit", resetAt: "2099-01-01T00:00:00Z" });
   }]);
   const message = await run([user("hi")]);
   assert.equal(message.stopReason, "error");
+  assert.equal(message.errorStatus, 429);
+  assert.ok(is(message.errorId, Flag.Transient));
   assert.ok(!is(message.errorId, Flag.UsageLimit));
-  for (const host of state.values()) host.close();
+  assert.doesNotMatch(message.errorMessage ?? "", /retry-after-ms/);
+  provider.close();
 });
 
-test("the reserve check refuses a new prompt before Vibe starts, and allows unknown budgets", async () => {
-  const resetsAt = Date.now() + 86_400_000;
-  const { agent, run } = harness([], {
-    budget: { remaining: async () => ({ fraction: 0.05, resetsAt }), reservePct: async () => 10 },
+test("a usage limit without a valid future reset has no retry hint", async () => {
+  for (const resetAt of [undefined, "invalid", "2000-01-01T00:00:00Z"]) {
+    const { run, provider } = harness([async () => {
+      throw new AgentError(-31001, "Allowance spent.", { reason: "usage_limit", resetAt });
+    }]);
+    const message = await run([user("hi")]);
+    assert.equal(message.errorStatus, 429);
+    assert.ok(is(message.errorId, Flag.UsageLimit));
+    assert.doesNotMatch(message.errorMessage ?? "", /retry-after-ms/);
+    provider.close();
+  }
+});
+
+test("a rejected login blocks the prompt, discards the session and checks the next one", async () => {
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const checked: string[] = [];
+  const { run, agent, provider } = harness([async () => ({ stopReason: "end_turn" })], {
+    onSession: async (connection, id) => {
+      assert.equal(connection.closedReason, undefined);
+      checked.push(id);
+      if (checked.length === 1) {
+        started.resolve();
+        await gate.promise;
+        throw new Error("Vibe login required");
+      }
+    },
   });
-  const message = await run([user("hi")]);
+  const pending = run([user("private")]);
+  await started.promise;
+  assert.deepEqual(agent.prompts, []);
+  gate.resolve();
+  const message = await pending;
   assert.equal(message.stopReason, "error");
-  assert.ok(is(message.errorId, Flag.UsageLimit));
-  assert.match(message.errorMessage ?? "", /5% of the monthly Vibe allowance left/);
-  assert.equal(agent.spawned, 0);
-  await checkBudget({ remaining: async () => undefined, reservePct: async () => 10 });
-  await checkBudget({ remaining: async () => ({ fraction: 0.5 }), reservePct: async () => 10 });
-  // Nowhere to fall back to: the API allowance is spent as well, so the reserve does not stop Vibe.
-  await checkBudget({ remaining: async () => ({ fraction: 0.05, apiExhausted: true }), reservePct: async () => 10 });
-  await assert.rejects(checkBudget({ remaining: async () => ({ fraction: 0.05, apiExhausted: false }), reservePct: async () => 10 }));
+  assert.match(message.errorMessage ?? "", /Vibe login required/);
+  assert.deepEqual(agent.prompts, []);
+  assert.equal(agent.closes, 1);
+  assert.equal((await run([user("new login")])).stopReason, "stop");
+  assert.deepEqual(checked, ["vibe-1", "vibe-2"]);
+  assert.equal(agent.prompts.length, 1);
+  provider.close();
+});
+
+test("session/load checks the login again; rejection never falls through to session/new", async () => {
+  const checked: string[] = [];
+  const reply = async () => ({ stopReason: "end_turn" });
+  const { run, agent, provider } = harness([reply, reply, reply], {
+    onSession: async (_connection, id) => {
+      checked.push(id);
+      if (checked.length === 3) throw new Error("Login changed");
+    },
+  });
+  const transcript: Message[] = [user("hi")];
+  transcript.push(await run(transcript), user("again", 2));
+  transcript.push(await run(transcript), user("after restart", 3));
+  assert.deepEqual(checked, ["vibe-1"]);
+  agent.disconnect();
+  transcript.push(await run(transcript), user("not sent", 4));
+  assert.equal(agent.prompts.at(-1), "after restart");
+  agent.disconnect();
+  const message = await run(transcript);
+  assert.match(message.errorMessage ?? "", /Login changed/);
+  assert.deepEqual(checked, ["vibe-1", "vibe-1", "vibe-1"]);
+  assert.equal(agent.sessions, 1);
+  assert.equal(agent.prompts.length, 3);
+  provider.close();
 });
 
 test("an abort cancels Vibe's turn and keeps the session for the next prompt", async () => {
@@ -339,6 +418,18 @@ test("a request without session state uses a throwaway host", async () => {
   const message = await provider.streamSimple(MODEL, { messages: [user("name this")] }).result();
   assert.equal(message.stopReason, "stop");
   assert.equal(agent.spawned, 1);
+  assert.equal(agent.closes, 1);
+});
+
+test("an unresumable throwaway tool call never keeps an approval or a process alive", async () => {
+  const { agent, provider } = harness([async ({ agent: a, sessionId }) => {
+    await a.callTool(sessionId, "t", "read", { path: "a" }, {});
+    return { stopReason: "end_turn" };
+  }]);
+  const message = await provider.streamSimple(MODEL, { messages: [user("read")], tools: TOOLS }).result();
+  assert.equal(message.stopReason, "toolUse");
+  await agent.waitForCancel();
+  assert.equal(agent.closes, 1);
 });
 
 /** An environment with no Vibe catalog: the built-in model list. */
@@ -367,6 +458,81 @@ test("audio and video parts reach Vibe as a note, never as an image", () => {
   );
 });
 
+test("shutdown invalidates a pending prewarm and a pending first launch", async () => {
+  for (const prewarm of [true, false]) {
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const { provider, agent, run, state } = harness([], {
+      launch: async () => {
+        started.resolve();
+        await resume.promise;
+        return { binary: "vibe-acp", env: {} };
+      },
+    });
+    const pending = prewarm ? provider.prewarm(process.cwd()) : run([user("hi")]);
+    await started.promise;
+    provider.close();
+    resume.resolve();
+    const result = await pending;
+    if (!prewarm) assert.ok(result && result.stopReason === "error");
+    assert.equal(agent.spawned, 0);
+    assert.equal(state.size, 0);
+  }
+});
+
+test("a prompt overtaking a prewarm does not leave an extra process", async () => {
+  const pending = Promise.withResolvers<void>();
+  let launches = 0;
+  const { provider, run, agent } = harness([async () => ({ stopReason: "end_turn" })], {
+    launch: async () => {
+      if (++launches === 1) await pending.promise;
+      return { binary: "vibe-acp", env: {} };
+    },
+  });
+  const warming = provider.prewarm(process.cwd());
+  assert.equal((await run([user("hi")])).stopReason, "stop");
+  pending.resolve();
+  await warming;
+  assert.equal(agent.spawned, 1);
+  provider.close();
+  assert.equal(agent.closes, 1);
+});
+
+test("a failed ACP write closes its transport and rejects the step", async () => {
+  let closed = 0;
+  const { provider, run } = harness([], {
+    transport: () => ({
+      write: () => { throw new Error("broken pipe"); },
+      onLine: () => undefined,
+      onClose: () => undefined,
+      close: () => { closed++; },
+    }),
+  });
+  const message = await run([user("hi")]);
+  assert.equal(message.stopReason, "error");
+  assert.match(message.errorMessage ?? "", /broken pipe/);
+  provider.close();
+  assert.equal(closed, 1);
+});
+
+test("shutdown closes a transport waiting for initialize and settles the stream", async () => {
+  const started = Promise.withResolvers<void>();
+  let closed = 0;
+  const { provider, run } = harness([], {
+    transport: () => ({
+      write: () => started.resolve(),
+      onLine: () => undefined,
+      onClose: () => undefined,
+      close: () => { closed++; },
+    }),
+  });
+  const pending = run([user("hi")]);
+  await started.promise;
+  provider.close();
+  assert.equal((await pending).stopReason, "error");
+  assert.equal(closed, 1);
+});
+
 test("a prewarmed vibe-acp is taken by the first host for the same directory", async () => {
   const { agent, provider, run, state } = harness([async ({ sessionId, agent: a }) => {
     a.update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hi" } });
@@ -392,8 +558,8 @@ test("a prewarmed vibe-acp for another directory is not used, and stops with the
   assert.equal(message.stopReason, "stop");
   assert.equal(agent.spawned, 2);
   provider.close();
-  assert.equal(agent.closes, 1);
-  for (const host of state.values()) host.close();
+  assert.equal(agent.closes, 2);
+  assert.equal(state.size, 0);
 });
 
 test("thinking maps omp efforts to the nearest level the Vibe model offers", () => {
@@ -417,14 +583,22 @@ test("models take their window, reasoning levels and vision from Vibe's own cata
     capabilities: { completion_chat: true, function_calling: true, vision: true },
     ...extra,
   });
-  const catalog = (at: number, models: Json[]) => JSON.stringify({ hash: { stored_at_timestamp: at, payload: { models } } });
+  const now = Date.now() / 1000;
+  const bucket = (age: number, models: Json[]) => ({ stored_at_timestamp: now - age, payload: { models } });
+  const catalog = (age: number, models: Json[], principal = "user") => JSON.stringify({ [principal]: bucket(age, models) });
   try {
     assert.deepEqual(modelInputs(loadModels(env)).map(model => [model.id, model.contextWindow]),
       [["mistral-large-4-0", 1_048_576], ["zai-glm-5-3", 1_048_576], ["zai-glm-5-3-flash", 1_048_576], ["deepseek-v4-1-flash-1017", 1_048_576]]);
 
-    await fs.writeFile(path.join(userHome, "model_catalog_cache.json"), catalog(1, [row("stale")]));
-    await fs.mkdir(path.join(root, "state", "home"), { recursive: true });
-    await fs.writeFile(path.join(root, "state", "home", "model_catalog_cache.json"), catalog(2, [
+    const managed = path.join(root, "state", "home");
+    await fs.mkdir(managed, { recursive: true });
+    const managedFile = path.join(managed, "model_catalog_cache.json");
+    const userFile = path.join(userHome, "model_catalog_cache.json");
+    const bootstrap = loadModels(env);
+    await fs.writeFile(managedFile, catalog(1, [row("old-login")], "previous"));
+    assert.deepEqual(loadModels(env).map(model => model.id), ["old-login"]);
+    // A newer timestamp in the managed home must not override a changed user login.
+    await fs.writeFile(userFile, catalog(2, [
       row("zai-glm-5-3-flash", { label: "GLM 5.3 Flash (Mistral Hosted)", max_context_length: 1_048_576, parameters: { reasoning: ["low", "high", "max"] } }),
       // A plan variant that aliases another listed model is that model, not a second one.
       row("zai-glm-5-3-flash-vibe-free", { aliases: ["zai-glm-5-3-flash"] }),
@@ -453,8 +627,32 @@ test("models take their window, reasoning levels and vision from Vibe's own cata
     assert.equal(vibeThinking(offered, "mistral-medium-latest", { reasoning: "low" as never }), "high");
     assert.equal(vibeThinking(offered, "text-only", { reasoning: "high" as never }), undefined);
 
-    await fs.writeFile(path.join(root, "state", "home", "model_catalog_cache.json"), "not json");
-    assert.deepEqual(loadModels(env).map(model => model.id), ["stale"]);
+    await fs.writeFile(path.join(userHome, "model_catalog_cache.json"), catalog(3, [
+      row("mistral-medium-latest", { max_context_length: 8192 }),
+      row("new", { max_output_tokens: 4096 }),
+      row("small", { max_context_length: 2048, max_output_tokens: -1 }),
+      row("invalid", { max_context_length: 0.5 }),
+      row("new", { max_output_tokens: 4096 }),
+    ]));
+    assert.deepEqual(modelInputs(loadModels(env)).map(model => [model.id, model.maxTokens]), [
+      ["mistral-medium-latest", 8192], ["new", 4096], ["small", 2048],
+    ]);
+    await fs.writeFile(managedFile, catalog(1, [row("same-login")]));
+    assert.deepEqual(loadModels(env).map(model => model.id), ["same-login"]);
+    await fs.writeFile(userFile, JSON.stringify({
+      user: bucket(1, [row("first")]), second: bucket(2, [row("second")]),
+    }));
+    assert.deepEqual(loadModels(env), bootstrap, "timestamps do not disambiguate logins");
+    await fs.writeFile(userFile, JSON.stringify({
+      user: bucket(0, [row("official")]), "user@other.example": bucket(0, [row("custom")]),
+    }));
+    assert.deepEqual(loadModels(env).map(model => model.id), ["official"]);
+    await fs.writeFile(userFile, catalog(0, [row("custom")], "user@other.example"));
+    assert.deepEqual(loadModels(env), bootstrap);
+    await fs.writeFile(userFile, "not json");
+    assert.deepEqual(loadModels(env).map(model => model.id), ["same-login"]);
+    await fs.writeFile(managedFile, catalog(31 * 86_400, [row("expired")]));
+    assert.deepEqual(loadModels(env), bootstrap);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
@@ -531,6 +729,29 @@ test("the managed Vibe home keeps Vibe's own additions, restores missing setting
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test("parallel sessions keep distinct MCP routes and release only their own state", async () => {
+  const reply = async () => ({ stopReason: "end_turn" });
+  const main = new FakeAgent([reply, reply]);
+  const side = new FakeAgent([reply]);
+  const { run, state, provider } = harness([], {
+    transport: (_launch, cwd) => (cwd === "/side" ? side : main).transport(),
+  });
+  const first = user("main");
+  const [answer, other] = await Promise.all([run([first]), run([user("side")], { sessionId: "side", cwd: "/side" })]);
+  assert.equal(other.stopReason, "stop");
+  assert.notEqual(main.mcpUrl, side.mcpUrl);
+  for (const host of state.values()) host.releaseSession("side");
+  assert.equal(state.size, 1);
+  assert.equal(side.closes, 1);
+  assert.equal((await fetch(side.mcpUrl)).status, 404);
+  assert.ok(Array.isArray((await main.mcp("tools/list", {})).tools));
+  assert.equal((await run([first, answer, user("next", 2)])).stopReason, "stop");
+  assert.equal(main.prompts.at(-1), "next");
+  provider.close();
+  assert.equal(main.closes, 1);
+  assert.equal(state.size, 0);
 });
 
 test("a side turn's release leaves the main session's turn running; only its own session closes the host", async () => {
